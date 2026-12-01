@@ -9,28 +9,30 @@ import {
   pickDirectory,
   playLocal,
   restoreDir,
+  thumbOf,
   useFiles,
   type LocalItem,
 } from '../local';
 import { I, esc, spinner, toast, toastErr } from '../ui';
 
-const MAX_ROWS = 400;
+const MAX_TILES = 400;
 let filter = '';
 
 export function mountLocal(el: HTMLElement) {
-  const dirInput = document.createElement('input');
-  const supportsDirInput = 'webkitdirectory' in dirInput;
+  const supportsDirInput = 'webkitdirectory' in document.createElement('input');
 
   el.innerHTML = `<section>
     <h1>No aparelho</h1>
-    <p class="muted small">Escolha uma pasta e o app encontra os arquivos .flac e .mp4 dentro dela, inclusive em subpastas.</p>
+    <p class="muted small">Escolha uma pasta e o app encontra os arquivos .mp3, .flac e .mp4 dentro dela, inclusive em subpastas.</p>
     <div class="actions src"></div>
     <div class="lib"></div>
     <input type="file" class="fdir" webkitdirectory multiple hidden>
-    <input type="file" class="ffiles" multiple accept=".mp4,.m4v,.flac,video/mp4,audio/flac,audio/x-flac" hidden>
+    <input type="file" class="ffiles" multiple accept=".mp3,.flac,.mp4,.m4v,audio/mpeg,audio/flac,audio/x-flac,video/mp4" hidden>
   </section>`;
   const src = el.querySelector<HTMLElement>('.src')!;
   const lib = el.querySelector<HTMLElement>('.lib')!;
+  let shown: LocalItem[] = [];
+  let io: IntersectionObserver | null = null;
 
   function renderSources(reopen = false) {
     const name = getDirName();
@@ -46,32 +48,70 @@ export function mountLocal(el: HTMLElement) {
     return q ? all.filter((it) => (it.name + ' ' + it.folder).toLowerCase().includes(q)) : all;
   };
 
-  function renderList() {
+  function renderLib() {
     const all = getLibrary();
     if (!all.length) {
-      lib.innerHTML = getDirName()
-        ? '<p class="muted">Nenhum .flac ou .mp4 encontrado nessa pasta.</p>'
-        : '';
+      io?.disconnect();
+      lib.innerHTML = getDirName() ? '<p class="muted">Nenhum .mp3, .flac ou .mp4 encontrado nessa pasta.</p>' : '';
       return;
     }
-    const items = visible();
-    const cur = currentLocal();
-    const flacWarn = !flacSupported() && all.some((i) => i.kind === 'audio');
+    const flacWarn = !flacSupported() && all.some((i) => /\.flac$/i.test(i.name));
     lib.innerHTML = `
       ${flacWarn ? '<p class="note">Este navegador não toca FLAC. Use o Chrome atualizado.</p>' : ''}
       <div class="title-row"><h3>${all.length} arquivo(s)</h3><span>
         <button class="icon playall" aria-label="Tocar tudo">${I.play}</button>
         <button class="icon shuffleall" aria-label="Tocar no aleatório">${I.shuffle}</button></span></div>
       <input type="search" class="lq" placeholder="Filtrar por nome ou pasta" value="${esc(filter)}">
-      <ul class="list">${items
-        .slice(0, MAX_ROWS)
-        .map(
-          (it, i) => `<li class="row${it === cur ? ' playing' : ''}"><button class="row-main" data-i="${i}">
-            <span class="ficon">${it.kind === 'audio' ? I.music : I.film}</span>
-            <span class="meta"><b>${escName(it)}</b><small>${esc(it.folder)}</small></span></button></li>`,
-        )
-        .join('')}</ul>
-      ${items.length > MAX_ROWS ? `<p class="muted small">Mostrando ${MAX_ROWS} de ${items.length}. Use o filtro.</p>` : ''}`;
+      <ul class="grid"></ul>
+      <p class="muted small more"></p>`;
+    renderGrid();
+  }
+
+  function renderGrid() {
+    const grid = lib.querySelector<HTMLElement>('.grid');
+    if (!grid) return;
+    shown = visible();
+    const cur = currentLocal();
+    grid.innerHTML = shown
+      .slice(0, MAX_TILES)
+      .map(
+        (it, i) => `<li><button class="tile${it === cur ? ' playing' : ''}" data-i="${i}">
+          <span class="thumb" data-t="${i}">${it.kind === 'audio' ? I.music : I.film}${it.kind === 'video' ? `<i class="badge">${I.play}</i>` : ''}</span>
+          <b>${escName(it)}</b><small>${esc(it.folder)}</small></button></li>`,
+      )
+      .join('');
+    lib.querySelector('.more')!.textContent =
+      shown.length > MAX_TILES ? `Mostrando ${MAX_TILES} de ${shown.length}. Use o filtro.` : '';
+
+    // Gera as miniaturas só quando o quadrado aparece na tela.
+    io?.disconnect();
+    io = new IntersectionObserver(
+      (entries) => {
+        for (const e of entries) {
+          if (!e.isIntersecting) continue;
+          const box = e.target as HTMLElement;
+          io!.unobserve(box);
+          const it = shown[+box.dataset.t!];
+          thumbOf(it).then((url) => {
+            if (!url || !box.isConnected) return;
+            const img = new Image();
+            img.alt = '';
+            img.onload = () => box.classList.add('has-img');
+            img.src = url;
+            box.prepend(img);
+          });
+        }
+      },
+      { rootMargin: '300px' },
+    );
+    grid.querySelectorAll('.thumb').forEach((t) => io!.observe(t));
+  }
+
+  function markPlaying() {
+    const cur = currentLocal();
+    lib.querySelectorAll<HTMLElement>('.tile').forEach((t) =>
+      t.classList.toggle('playing', shown[+t.dataset.i!] === cur),
+    );
   }
 
   el.addEventListener('click', async (e) => {
@@ -87,17 +127,15 @@ export function mountLocal(el: HTMLElement) {
       else if (t.closest('.reopen')) {
         lib.innerHTML = spinner();
         if ((await restoreDir(true)) === 'ok') renderSources();
-        else renderList();
+        else renderLib();
       } else if (t.closest('.playall')) playLocal(visible(), 0);
-      else if (t.closest('.shuffleall')) {
-        const list = [...visible()].sort(() => Math.random() - 0.5);
-        playLocal(list, 0);
-      } else {
-        const row = t.closest<HTMLElement>('[data-i]');
-        if (row) playLocal(visible(), +row.dataset.i!);
+      else if (t.closest('.shuffleall')) playLocal([...visible()].sort(() => Math.random() - 0.5), 0);
+      else {
+        const tile = t.closest<HTMLElement>('[data-i]');
+        if (tile) playLocal(shown, +tile.dataset.i!);
       }
     } catch (err) {
-      renderList();
+      renderLib();
       if ((err as Error).name !== 'AbortError') toastErr(err);
     }
   });
@@ -106,7 +144,7 @@ export function mountLocal(el: HTMLElement) {
     const input = e.target as HTMLInputElement;
     if (input.type !== 'file' || !input.files?.length) return;
     const n = useFiles(input.files);
-    toast(n ? `${n} arquivo(s) encontrados` : 'Nenhum .flac ou .mp4 encontrado');
+    toast(n ? `${n} arquivo(s) encontrados` : 'Nenhum .mp3, .flac ou .mp4 encontrado');
     input.value = '';
   });
 
@@ -114,30 +152,26 @@ export function mountLocal(el: HTMLElement) {
     const q = e.target as HTMLInputElement;
     if (!q.classList.contains('lq')) return;
     filter = q.value;
-    const pos = q.selectionStart;
-    renderList();
-    const nq = el.querySelector<HTMLInputElement>('.lq')!;
-    nq.focus();
-    nq.setSelectionRange(pos, pos);
+    renderGrid();
   });
 
-  const offLib = onLibrary(renderList);
-  const onLocal = () => renderList();
-  window.addEventListener('local-changed', onLocal);
+  const offLib = onLibrary(renderLib);
+  window.addEventListener('local-changed', markPlaying);
 
   renderSources();
-  renderList();
+  renderLib();
   if (!getLibrary().length && canPickDir) {
     restoreDir(false)
       .then((r) => {
         renderSources(r === 'prompt');
-        renderList();
+        renderLib();
       })
       .catch(() => {});
   }
 
   return () => {
     offLib();
-    window.removeEventListener('local-changed', onLocal);
+    io?.disconnect();
+    window.removeEventListener('local-changed', markPlaying);
   };
 }

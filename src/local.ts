@@ -1,6 +1,7 @@
-// Mídia local (.mp4 / .flac): biblioteca, leitura de tags FLAC e um player global
+// Mídia local (.mp3 / .flac / .mp4): biblioteca, tags, miniaturas e um player global
 // que continua tocando ao trocar de aba.
 import { flacTags, type Tags } from './flac';
+import { id3Tags } from './id3';
 import { I, esc, fmtTime, toast } from './ui';
 
 export type LocalItem = {
@@ -11,9 +12,100 @@ export type LocalItem = {
   handle?: FileSystemFileHandle;
 };
 
-export const MEDIA_EXT = /\.(mp4|m4v|flac)$/i;
+export const MEDIA_EXT = /\.(mp3|flac|mp4|m4v)$/i;
 const stripExt = (n: string) => n.replace(/\.[^.]+$/, '');
-const kindOf = (n: string): LocalItem['kind'] => (/\.flac$/i.test(n) ? 'audio' : 'video');
+const kindOf = (n: string): LocalItem['kind'] => (/\.(flac|mp3)$/i.test(n) ? 'audio' : 'video');
+const fileOf = (it: LocalItem) => (it.file ? Promise.resolve(it.file) : it.handle!.getFile());
+
+/* ---------- Tags (cache por arquivo) ---------- */
+const tagCache = new WeakMap<LocalItem, Promise<Tags>>();
+function tagsOf(it: LocalItem, file: File): Promise<Tags> {
+  let p = tagCache.get(it);
+  if (!p) {
+    const read = /\.flac$/i.test(it.name) ? flacTags : /\.mp3$/i.test(it.name) ? id3Tags : null;
+    p = read ? read(file).catch((): Tags => ({})) : Promise.resolve({});
+    tagCache.set(it, p);
+  }
+  return p;
+}
+
+/* ---------- Miniaturas: capa do álbum ou um frame do vídeo ---------- */
+const THUMB = 360;
+const thumbCache = new WeakMap<LocalItem, Promise<string>>();
+let active = 0;
+const waiting: (() => void)[] = [];
+async function limit<T>(f: () => Promise<T>): Promise<T> {
+  if (active >= 2) await new Promise<void>((r) => waiting.push(r));
+  active++;
+  try {
+    return await f();
+  } finally {
+    active--;
+    waiting.shift()?.();
+  }
+}
+
+function drawCover(src: CanvasImageSource, w: number, h: number): Promise<string> {
+  const c = document.createElement('canvas');
+  c.width = c.height = THUMB;
+  const k = Math.max(THUMB / w, THUMB / h);
+  c.getContext('2d')!.drawImage(src, (THUMB - w * k) / 2, (THUMB - h * k) / 2, w * k, h * k);
+  return new Promise((res) => c.toBlob((b) => res(b ? URL.createObjectURL(b) : ''), 'image/jpeg', 0.8));
+}
+
+async function shrink(img: Blob) {
+  try {
+    const bmp = await createImageBitmap(img);
+    const url = await drawCover(bmp, bmp.width, bmp.height);
+    bmp.close();
+    return url;
+  } catch {
+    return URL.createObjectURL(img);
+  }
+}
+
+const once = (el: HTMLMediaElement, ev: string, ms: number) =>
+  new Promise<void>((res, rej) => {
+    const t = setTimeout(() => rej(new Error('timeout')), ms);
+    el.addEventListener(ev, () => (clearTimeout(t), res()), { once: true });
+    el.addEventListener('error', () => (clearTimeout(t), rej(new Error('erro'))), { once: true });
+  });
+
+async function videoFrame(file: File) {
+  const url = URL.createObjectURL(file);
+  const v = document.createElement('video');
+  v.muted = true;
+  v.playsInline = true;
+  v.preload = 'metadata';
+  v.src = url;
+  try {
+    await once(v, 'loadedmetadata', 8000);
+    if (!v.videoWidth) return '';
+    v.currentTime = Math.min((v.duration || 0) * 0.1, 10) || 0.1;
+    await once(v, 'seeked', 8000);
+    return await drawCover(v, v.videoWidth, v.videoHeight);
+  } catch {
+    return '';
+  } finally {
+    v.removeAttribute('src');
+    v.load();
+    URL.revokeObjectURL(url);
+  }
+}
+
+export function thumbOf(it: LocalItem): Promise<string> {
+  let p = thumbCache.get(it);
+  if (!p) {
+    p = limit(async () => {
+      const file = await fileOf(it);
+      if (it.kind === 'video') return videoFrame(file);
+      const t = await tagsOf(it, file);
+      return t.picture ? shrink(t.picture) : '';
+    }).catch(() => '');
+    thumbCache.set(it, p);
+  }
+  return p;
+}
 
 /* ---------- IndexedDB mínimo (guarda a pasta escolhida) ---------- */
 function idb(): Promise<IDBDatabase> {
@@ -229,7 +321,7 @@ async function load() {
   if (!it) return;
   let file: File;
   try {
-    file = it.file ?? (await it.handle!.getFile());
+    file = await fileOf(it);
   } catch {
     return toast('Não consegui abrir o arquivo. Escolha a pasta de novo.');
   }
@@ -239,7 +331,7 @@ async function load() {
   artUrl = '';
   meta = { title: stripExt(it.name), artist: it.folder.split('/').pop() ?? '', album: '' };
   if (it.kind === 'audio') {
-    const tags = await flacTags(file).catch((): Tags => ({}));
+    const tags = await tagsOf(it, file);
     meta = { title: tags.title || meta.title, artist: tags.artist || meta.artist, album: tags.album ?? '' };
     if (tags.picture) artUrl = URL.createObjectURL(tags.picture);
   }
@@ -261,9 +353,13 @@ async function load() {
   }
 }
 
+/** Toca a lista a partir de `start` e já abre o player em tela cheia. */
 export function playLocal(list: LocalItem[], start: number) {
   queue = list;
   idx = start;
+  ensurePanel();
+  panel!.classList.add('open');
+  document.body.classList.add('has-lp');
   load();
 }
 
