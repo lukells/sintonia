@@ -4,6 +4,7 @@ import { getClientId, handleCallback, isLoggedIn, login, logout, redirectUri, se
 import { exportPlays, importPlays, loadPlays, syncPlays } from './history';
 import { I, esc, modal, toast, toastErr } from './ui';
 import { mountDiscover } from './views/discover';
+import { mountLocal } from './views/local';
 import { mountPlayer } from './views/player';
 import { mountPlaylists } from './views/playlists';
 import { mountSearch } from './views/search';
@@ -16,6 +17,7 @@ const TABS: [string, string, string, Mount][] = [
   ['playlists', 'Playlists', I.list, mountPlaylists],
   ['stats', 'Stats', I.chart, mountStats],
   ['discover', 'Descobrir', I.compass, mountDiscover],
+  ['local', 'Arquivos', I.folder, mountLocal],
 ];
 
 const app = document.getElementById('app')!;
